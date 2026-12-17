@@ -55,10 +55,10 @@ parse_error :: proc(position: tokenizer.Pos, message: string, args: ..any) {
 }
 
 parse_expression :: proc(text: string, location: Location) -> (^ast.Expr, Parsed) {
-	parsed := parse_odin(text, location)
+	parsed := parse_odin(strings.concatenate({"_ = ", text}), location)
 	if len(parsed.statements) == 1 {
-		if statement, ok := parsed.statements[0].derived.(^ast.Expr_Stmt); ok {
-			return statement.expr, parsed
+		if assign, ok := parsed.statements[0].derived.(^ast.Assign_Stmt); ok && len(assign.rhs) == 1 {
+			return assign.rhs[0], parsed
 		}
 	}
 	fail(location, "expected an expression: %s", text)
@@ -140,16 +140,32 @@ parse_line :: proc(source: Source_Line) -> Line {
 			append(&line.parts, Part{kind = .Gate, expression = expression, parsed = parsed})
 			position += opener + end + 1
 		case:
-			end := len(rest)
-			for stop in ([]string{" ", "\t", "|", "?", GATE_OPENER}) {
-				if found := strings.index(rest, stop); found >= 0 do end = min(end, found)
-			}
+			end := data_token_end(rest)
 			expression, parsed := parse_expression(rest[:end], source)
 			append(&line.parts, Part{kind = .Data, expression = expression, parsed = parsed, text = rest[:end]})
 			position += end
 		}
 	}
 	return line
+}
+
+// Spaces, tabs, `|` and `?`/`¿` end a data token only outside `()`, `[]` and `{}`.
+data_token_end :: proc(rest: string) -> int {
+	depth := 0
+	for index := 0; index < len(rest); index += 1 {
+		character := rest[index]
+		switch character {
+		case '(', '[', '{':
+			depth += 1
+		case ')', ']', '}':
+			if depth > 0 do depth -= 1
+		case ' ', '\t', '|', '?':
+			if depth == 0 do return index
+		case:
+			if depth == 0 && strings.has_prefix(rest[index:], GATE_OPENER) do return index
+		}
+	}
+	return len(rest)
 }
 
 starts_with_comparison :: proc(text: string) -> bool {

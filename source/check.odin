@@ -178,13 +178,35 @@ complete_type :: proc(program: ^Program, type: ^Type) {
 			scope := Scope{parsed = &field.parsed}
 			field.type = resolve_type(program, &scope, field.type_expression)
 		}
+		if type.kind == .Table && holds_table(field.type) {
+			fail(field.location, "%s holds a table and cannot be a column", field.name)
+		}
 	}
+}
+
+holds_table :: proc(type: ^Type) -> bool {
+	if type == nil do return false
+	#partial switch type.kind {
+	case .Table:
+		return true
+	case .Struct:
+		for field in type.fields {
+			if holds_table(field.type) do return true
+		}
+	case .Array:
+		return holds_table(type.element)
+	}
+	return false
 }
 
 resolve_type :: proc(program: ^Program, scope: ^Scope, expression: ^ast.Expr) -> ^Type {
 	location := node_location(scope, expression)
 	#partial switch node in expression.derived {
 	case ^ast.Ident:
+		if table := table_named(program, expression); table != nil {
+			complete_type(program, table)
+			return table
+		}
 		type, ok := program.names[node.name].(^Type)
 		if !ok do fail(location, "%s is not a type", node.name)
 		complete_type(program, type)
@@ -211,7 +233,9 @@ array_shape :: proc(program: ^Program, scope: ^Scope, array: ^ast.Array_Type) ->
 		if !ok || literal.tok.kind != .Integer do fail(location, "an array needs a fixed integer length")
 		count, _ = strconv.parse_int(literal.tok.text)
 	}
-	return resolve_type(program, scope, array.elem), count
+	element = resolve_type(program, scope, array.elem)
+	if holds_table(element) do fail(location, "an array cannot hold a table")
+	return element, count
 }
 
 // A size given by name: `shell_capacity :: 512`.
@@ -230,6 +254,7 @@ check_field :: proc(program: ^Program, field: ^Field) {
 	scope := Scope{parsed = &field.parsed}
 	if field.type_expression != nil {
 		field.type = resolve_type(program, &scope, field.type_expression)
+		if holds_table(field.type) do fail(field.location, "%s holds a table and cannot be stored in state", field.name)
 	}
 	if field.initial == nil {
 		if field.type == nil do fail(field.location, "%s needs a type or a value", field.name)
@@ -353,6 +378,7 @@ check_procedure :: proc(program: ^Program, procedure: ^Procedure) {
 		case ^Definition, ^Procedure, ^Match:
 			fail(location, "slot %s must be labeled with a type, a state name or a column", slot.name)
 		}
+		if holds_table(slot.type) do fail(location, "slot %s holds a table and is for foreign procs only", slot.name)
 		switch {
 		case slot.written:
 			if procedure.output != nil do fail(location, "%s writes two slots: %s and %s", procedure.name, procedure.output.name, slot.name)
@@ -384,6 +410,26 @@ check_foreign :: proc(program: ^Program, procedure: ^Procedure) {
 	}
 	procedure.input = &procedure.slots[0]
 	if len(procedure.slots) == 2 do procedure.output = &procedure.slots[1]
+	if procedure.output != nil && holds_table(procedure.output.type) {
+		fail(procedure.parsed.location, "%s cannot return %s, which holds a table", procedure.name, procedure.output.type.name)
+	}
+	if holds_table(procedure.input.type) {
+		if procedure.output == nil do fail(procedure.parsed.location, "%s takes a struct with a table, give it a return type", procedure.name)
+		note_table_foreign_access(&procedure.access, procedure.input.type)
+	}
+}
+
+note_table_foreign_access :: proc(access: ^Access, type: ^Type) {
+	#partial switch type.kind {
+	case .Table:
+		access.reads[column_name(type, "count")] = true
+		for column in type.fields {
+			access.reads[column_name(type, column.name)] = true
+			access.writes[column_name(type, column.name)] = true
+		}
+	case .Struct:
+		for field in type.fields do note_table_foreign_access(access, field.type)
+	}
 }
 
 // A foreign proc on a table gets the whole table once, changes it in place, and counts
@@ -484,7 +530,30 @@ gather_names :: proc(expression: ^ast.Expr, program: ^Program = nil) -> [dynamic
 			gather(node.left, names, program)
 			gather(node.right, names, program)
 		case ^ast.Comp_Lit:
-			for element in node.elems do gather(element, names, program)
+			struct_type: ^Type
+			if program != nil && node.type != nil {
+				if ident, ok := node.type.derived.(^ast.Ident); ok {
+					if type, is_type := program.names[ident.name].(^Type); is_type && type.kind == .Struct {
+						struct_type = type
+					}
+				}
+			}
+			for element in node.elems {
+				skip := false
+				if struct_type != nil {
+					if field_value, is_fv := element.derived.(^ast.Field_Value); is_fv {
+						if ident, ok := field_value.field.derived.(^ast.Ident); ok {
+							for field in struct_type.fields {
+								if field.name == ident.name && field.type != nil && field.type.kind == .Table {
+									skip = true
+									break
+								}
+							}
+						}
+					}
+				}
+				if !skip do gather(element, names, program)
+			}
 		case ^ast.Field_Value:
 			gather(node.value, names, program)
 		}
@@ -1025,11 +1094,25 @@ type_of :: proc(program: ^Program, scope: ^Scope, expression: ^ast.Expr) -> ^Typ
 				if !fits(type.element, type_of(program, scope, element), location) do fail(location, "%s holds %s", type.name, type.element.name)
 			}
 		case .Struct:
+			provided: map[string]bool
 			for element in node.elems {
 				field_value, ok := element.derived.(^ast.Field_Value)
 				if !ok do fail(location, "name each field: %s{health = 1}", type.name)
 				field := struct_field(type, field_value.field.derived.(^ast.Ident).name, location)
+				provided[field.name] = true
+				if field.type.kind == .Table {
+					if table_named(program, field_value.value) != field.type {
+						fail(location, "%s.%s must be table %s", type.name, field.name, field.type.name)
+					}
+					scope.touches_state = true
+					continue
+				}
 				if !fits(field.type, type_of(program, scope, field_value.value), location) do fail(location, "%s.%s is %s", type.name, field.name, field.type.name)
+			}
+			for field in type.fields {
+				if field.type.kind == .Table && !provided[field.name] {
+					fail(location, "%s.%s must be set to %s", type.name, field.name, field.type.name)
+				}
 			}
 		case:
 			fail(location, "%s cannot be built with {}", type.name)

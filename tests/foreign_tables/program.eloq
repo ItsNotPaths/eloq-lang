@@ -1,0 +1,41 @@
+// Structs holding tables pass pointers to foreign procs, with scalars alongside.
+nodes :: table 8
+	value : float
+
+edges :: table 8
+	from : int
+	to   : int
+
+Pair_Step :: struct
+	nodes : nodes
+	edges : edges
+	scale : float
+
+Sum_Query :: struct
+	nodes : nodes
+	bonus : float
+
+state foreign_tables
+	dirty  := true
+	factor := 2.0
+	before := 0.0
+	after  := 0.0
+	total  := 0.0
+
+first_value :: nodes[0].value
+sum_args    :: Sum_Query{nodes = nodes, bonus = 1.5}
+
+propagate :: foreign Pair_Step |proc| bool
+	for (int row = 0; row < input.edges->count; row += 1) {
+		int from = input.edges->from[row];
+		int to = input.edges->to[row];
+		input.nodes->value[to] += input.nodes->value[from] * input.scale;
+	}
+	return false;
+
+sum_scaled :: foreign "sum_scaled" Sum_Query |proc| float
+
+first_value before
+?dirty? Pair_Step{nodes = nodes, edges = edges, scale = factor} |propagate| dirty
+first_value after
+sum_args |sum_scaled| total

@@ -1,0 +1,8 @@
+items :: table 4
+	x : int
+
+Holder :: struct
+	items : items
+
+state bad
+	h : Holder

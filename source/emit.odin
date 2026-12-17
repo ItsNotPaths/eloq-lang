@@ -34,8 +34,8 @@ emit_program :: proc(program: ^Program, header_name: string) -> (header: string,
 	for match in program.matches {
 		if !match.has_pipes do append(&value_matches, match)
 	}
-	for definition in values do fmt.sbprintf(out, "%s;\n", value_signature(definition.name, definition.type, definition.row_table, writes_state(definition.access), state_type))
-	for match in value_matches do fmt.sbprintf(out, "%s;\n", value_signature(match.name, match.type, match.row_table, writes_state(match.access), state_type))
+	for definition in values do fmt.sbprintf(out, "%s;\n", value_signature(definition.name, definition.type, definition.row_table, writes_state(definition.access) || holds_table(definition.type), state_type))
+	for match in value_matches do fmt.sbprintf(out, "%s;\n", value_signature(match.name, match.type, match.row_table, writes_state(match.access) || holds_table(match.type), state_type))
 	for procedure in program.procedures {
 		signature := foreign_signature(procedure) if procedure.foreign_name != "" else procedure_signature(program, procedure, state_type)
 		fmt.sbprintf(out, "%s;\n", signature)
@@ -53,7 +53,7 @@ emit_program :: proc(program: ^Program, header_name: string) -> (header: string,
 		}
 		body := strings.to_string(body_builder)
 		uses_state := strings.contains(body, "state->") || strings.contains(body, "(state")
-		fmt.sbprintf(out, "\n%s {{\n%s%s", value_signature(definition.name, definition.type, definition.row_table, writes_state(definition.access), state_type), "" if uses_state else "\t(void)state;\n", body)
+		fmt.sbprintf(out, "\n%s {{\n%s%s", value_signature(definition.name, definition.type, definition.row_table, writes_state(definition.access) || holds_table(definition.type), state_type), "" if uses_state else "\t(void)state;\n", body)
 	}
 	for match in value_matches do emit_value_match(program, out, match, state_type)
 	for procedure in program.procedures {
@@ -116,7 +116,10 @@ emit_type :: proc(out: Output, type: ^Type, emitted: ^map[^Type]bool) {
 	case .Struct:
 		for field in type.fields do emit_type(out, field.type, emitted)
 		fmt.sbprintf(out, "typedef struct {{\n")
-		for field in type.fields do fmt.sbprintf(out, "\t%s %s;\n", c_type_name(field.type), field.name)
+		for field in type.fields {
+			pointer := " *restrict " if field.type.kind == .Table else " "
+			fmt.sbprintf(out, "\t%s%s%s;\n", c_type_name(field.type), pointer, field.name)
+		}
 		fmt.sbprintf(out, "}} %s;\n\n", type.name)
 	case .Table:
 		emit_type(out, type.row, emitted)
@@ -439,13 +442,13 @@ procedure_signature :: proc(program: ^Program, procedure: ^Procedure, state_type
 
 recompute_every_read: bool
 
-// An on-demand value that can live in a step local: not constant, not per row.
+// An on-demand value that can live in a step local: not constant, not per row, no tables.
 step_value :: proc(program: ^Program, name: string) -> (access: ^Access, type: ^Type, ok: bool) {
 	#partial switch found in program.names[name] {
 	case ^Definition:
-		if !found.constant && found.row_table == nil do return &found.access, found.type, true
+		if !found.constant && found.row_table == nil && !holds_table(found.type) do return &found.access, found.type, true
 	case ^Match:
-		if !found.has_pipes && found.row_table == nil do return &found.access, found.type, true
+		if !found.has_pipes && found.row_table == nil && !holds_table(found.type) do return &found.access, found.type, true
 	}
 	return nil, nil, false
 }
@@ -1055,7 +1058,7 @@ case_labels :: proc(match: ^Match, arm_index: int) -> string {
 }
 
 emit_value_match :: proc(program: ^Program, out: Output, match: ^Match, state_type: string) {
-	fmt.sbprintf(out, "\n%s {{\n", value_signature(match.name, match.type, match.row_table, writes_state(match.access), state_type))
+	fmt.sbprintf(out, "\n%s {{\n", value_signature(match.name, match.type, match.row_table, writes_state(match.access) || holds_table(match.type), state_type))
 	if !match.touches_state do fmt.sbprintf(out, "\t(void)state;\n")
 	row, on_fail := table_row(match.row_table), zero_return(match.type)
 	subject_scope := Scope{parsed = &match.parsed, row_table = match.row_table}
@@ -1223,7 +1226,11 @@ emit_expression :: proc(program: ^Program, scope: ^Scope, out: Output, expressio
 			field_value := item.derived.(^ast.Field_Value)
 			field := struct_field(type, field_value.field.derived.(^ast.Ident).name, {})
 			fmt.sbprintf(out, "%s.%s = ", index == 0 ? " " : ", ", field.name)
-			emit_expression(program, scope, out, field_value.value, field.type)
+			if field.type.kind == .Table {
+				fmt.sbprintf(out, "&state->%s", field.type.name)
+			} else {
+				emit_expression(program, scope, out, field_value.value, field.type)
+			}
 		}
 		fmt.sbprintf(out, " }}")
 	}

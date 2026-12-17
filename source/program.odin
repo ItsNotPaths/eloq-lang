@@ -51,6 +51,7 @@ Access :: struct {
 	direct_reads: map[string]bool, // reads made here or by called procs, not through a value
 	index_writes: map[string]bool, // columns written by index: `enemies[target].health`
 	indexes:      bool, // some index can be out of range: an abcont
+	pipes:        bool, // some value is a pipe, whose procs take state as writable
 }
 
 Check_Status :: enum {

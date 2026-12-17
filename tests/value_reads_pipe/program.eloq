@@ -1,0 +1,18 @@
+// Values and matches that read a value pipe.
+include math
+
+state value_reads_pipe
+	offset := Vector3{0, 3, 4}
+	report := 0.0
+
+distance        :: offset |length|
+double_distance :: distance * 2
+far_away        :: double_distance > 5
+reported :: ?far_away?
+	true : double_distance
+	else : 0.0
+
+copy_float ::
+	$float = float
+
+reported |copy_float| report

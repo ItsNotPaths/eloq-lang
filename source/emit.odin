@@ -34,15 +34,15 @@ emit_program :: proc(program: ^Program, header_name: string) -> (header: string,
 	for match in program.matches {
 		if !match.has_pipes do append(&value_matches, match)
 	}
-	for definition in values do fmt.sbprintf(out, "%s;\n", value_signature(definition.name, definition.type, definition.row_table, writes_state(definition), state_type))
-	for match in value_matches do fmt.sbprintf(out, "%s;\n", value_signature(match.name, match.type, match.row_table, match.access.indexes, state_type))
+	for definition in values do fmt.sbprintf(out, "%s;\n", value_signature(definition.name, definition.type, definition.row_table, writes_state(definition.access), state_type))
+	for match in value_matches do fmt.sbprintf(out, "%s;\n", value_signature(match.name, match.type, match.row_table, writes_state(match.access), state_type))
 	for procedure in program.procedures {
 		signature := foreign_signature(procedure) if procedure.foreign_name != "" else procedure_signature(program, procedure, state_type)
 		fmt.sbprintf(out, "%s;\n", signature)
 	}
 	for definition in values {
 		scope := Scope{parsed = &definition.parsed, row_table = definition.row_table}
-		fmt.sbprintf(out, "\n%s {{\n", value_signature(definition.name, definition.type, definition.row_table, writes_state(definition), state_type))
+		fmt.sbprintf(out, "\n%s {{\n", value_signature(definition.name, definition.type, definition.row_table, writes_state(definition.access), state_type))
 		emit_index_checks(program, &scope, out, "\t", {definition.expression}, table_row(definition.row_table), zero_return(definition.type))
 		if len(definition.pipe) > 0 {
 			emit_value_pipe(program, &scope, out, definition)
@@ -237,8 +237,8 @@ value_signature :: proc(name: string, type: ^Type, row_table: ^Type, writable: b
 }
 
 // A value that indexes can record an abcont, and procs take state as writable.
-writes_state :: proc(definition: ^Definition) -> bool {
-	return definition.access.indexes || len(definition.pipe) > 0
+writes_state :: proc(access: Access) -> bool {
+	return access.indexes || access.pipes
 }
 
 emit_value_pipe :: proc(program: ^Program, scope: ^Scope, out: Output, definition: ^Definition) {
@@ -534,7 +534,7 @@ emit_procedure :: proc(program: ^Program, output: Output, procedure: ^Procedure,
 		if target_type.kind == .Array && assignment.op.text != "=" {
 			for element in 0 ..< target_type.count {
 				fmt.sbprintf(out, "\t")
-				emit_expression(program, &scope, out, target, nil, element)
+				emit_expression(program, &scope, out, target, nil, element, is_target = true)
 				fmt.sbprintf(out, " %s ", assignment.op.text)
 				emit_expression(program, &scope, out, assignment.rhs[0], target_type, element)
 				fmt.sbprintf(out, ";\n")
@@ -542,7 +542,7 @@ emit_procedure :: proc(program: ^Program, output: Output, procedure: ^Procedure,
 			continue
 		}
 		fmt.sbprintf(out, "\t")
-		emit_expression(program, &scope, out, target, nil)
+		emit_expression(program, &scope, out, target, nil, is_target = true)
 		fmt.sbprintf(out, " %s ", assignment.op.text)
 		emit_expression(program, &scope, out, assignment.rhs[0], target_type)
 		fmt.sbprintf(out, ";\n")
@@ -664,7 +664,7 @@ emit_parts :: proc(emitter: ^Line_Emitter, parts: []Part, flow: ^Type, flow_vari
 				target_type := default_type(type_of(program, &scope, part.expression))
 				for element in 0 ..< (target_type.count if target_type.kind == .Array else 1) {
 					fmt.sbprintf(out, "%s", indent)
-					emit_expression(program, &scope, out, part.expression, nil, element if target_type.kind == .Array else -1)
+					emit_expression(program, &scope, out, part.expression, nil, element if target_type.kind == .Array else -1, is_target = true)
 					fmt.sbprintf(out, " = %s%s;\n", flow_variable, element_access(target_type, element) if target_type.kind == .Array else "")
 				}
 			}
@@ -866,7 +866,7 @@ case_labels :: proc(match: ^Match, arm_index: int) -> string {
 }
 
 emit_value_match :: proc(program: ^Program, out: Output, match: ^Match, state_type: string) {
-	fmt.sbprintf(out, "\n%s {{\n", value_signature(match.name, match.type, match.row_table, match.access.indexes, state_type))
+	fmt.sbprintf(out, "\n%s {{\n", value_signature(match.name, match.type, match.row_table, writes_state(match.access), state_type))
 	if !match.touches_state do fmt.sbprintf(out, "\t(void)state;\n")
 	row, on_fail := table_row(match.row_table), zero_return(match.type)
 	subject_scope := Scope{parsed = &match.parsed, row_table = match.row_table}
@@ -931,14 +931,15 @@ holds_enum :: proc(type: ^Type) -> bool {
 }
 
 // Array math is written out per element. `element` picks one element, -1 is the whole value.
-emit_expression :: proc(program: ^Program, scope: ^Scope, out: Output, expression: ^ast.Expr, want: ^Type, element := -1) {
+emit_expression :: proc(program: ^Program, scope: ^Scope, out: Output, expression: ^ast.Expr, want: ^Type, element := -1, is_target := false) {
 	type := type_of(program, scope, expression)
 	want := want
 	if want != nil && want.kind == .Array && type.kind != .Array do want = want.element
 	if type.untyped && want != nil do type = want
 	type = default_type(type)
 
-	if type.kind == .Array && element < 0 && (distributes(expression) || reads_column(program, scope, expression)) {
+	// An assignment to a target must reach the column, not a copy of it.
+	if type.kind == .Array && element < 0 && !is_target && (distributes(expression) || reads_column(program, scope, expression)) {
 		fmt.sbprintf(out, "(%s){{{{", c_type_name(type))
 		for index in 0 ..< type.count {
 			if index > 0 do fmt.sbprintf(out, ", ")
@@ -980,7 +981,7 @@ emit_expression :: proc(program: ^Program, scope: ^Scope, out: Output, expressio
 			emit_element(out, type, element)
 			return
 		}
-		emit_expression(program, scope, out, node.expr, nil)
+		emit_expression(program, scope, out, node.expr, nil, is_target = is_target)
 		base := type_of(program, scope, node.expr)
 		if base.kind == .Array {
 			fmt.sbprintf(out, "%s", element_access(base, element_index(base, node.field.name)))
@@ -993,7 +994,7 @@ emit_expression :: proc(program: ^Program, scope: ^Scope, out: Output, expressio
 			fmt.sbprintf(out, "%s", row_literal(table_named(program, node.expr), index_text(program, scope, node.index)))
 			return
 		}
-		emit_expression(program, scope, out, node.expr, nil)
+		emit_expression(program, scope, out, node.expr, nil, is_target = is_target)
 		fmt.sbprintf(out, ".elements[%s]", index_text(program, scope, node.index))
 		emit_element(out, type, element)
 	case ^ast.Unary_Expr:

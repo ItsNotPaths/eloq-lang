@@ -1,0 +1,29 @@
+// Vector columns written by index, whole and by component.
+include math
+
+crates :: table 4
+	position : Vector3
+
+state index_vector_writes
+	slot    := 0
+	corner  := Vector3{1, 2, 3}
+	height  := 9.0
+
+put_down ::
+	crates[$slot].position = corner
+
+nudge ::
+	crates[$slot].position += corner
+
+lift ::
+	crates[$slot].position.y = height
+
+tilt ::
+	crates[$slot].position.z += height
+
+slot   |put_down| slot
+slot   |nudge|    slot
+slot   |lift|     slot
+slot   |tilt|     slot
+corner crates[3].position
+height crates[3].position.x

@@ -31,6 +31,7 @@ note_value_read :: proc(scope: ^Scope, name: string, value: Access) {
 	scope.access.value_reads[name] = true
 	for read in value.reads do scope.access.reads[read] = true
 	scope.access.indexes ||= value.indexes
+	scope.access.pipes ||= value.pipes
 }
 
 merge_access :: proc(into: ^Access, from: Access) {
@@ -41,6 +42,7 @@ merge_access :: proc(into: ^Access, from: Access) {
 	for name in from.direct_reads do into.direct_reads[name] = true
 	for name in from.index_writes do into.index_writes[name] = true
 	into.indexes ||= from.indexes
+	into.pipes ||= from.pipes
 }
 
 column_name :: proc(table: ^Type, column: string) -> string {
@@ -246,7 +248,10 @@ check_definition :: proc(program: ^Program, definition: ^Definition) {
 	scope := Scope{parsed = &definition.parsed, row_open = true, access = &definition.access}
 	type := type_of(program, &scope, definition.expression)
 	definition.row_table = scope.row_table
-	if len(definition.pipe) > 0 do type = check_value_pipe(program, definition, default_type(type))
+	if len(definition.pipe) > 0 {
+		definition.access.pipes = true
+		type = check_value_pipe(program, definition, default_type(type))
+	}
 	definition.constant = !scope.touches_state && len(definition.pipe) == 0
 	definition.type = definition.constant ? type : default_type(type)
 	definition.status = .Checked

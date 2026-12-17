@@ -1,0 +1,55 @@
+// Invariant gates wrap row loops, non-flow gates run before the head,
+// `.count` does not loop over a table, and removal skips untouched tables.
+items :: table 8
+	active     : bool
+	target     : int
+	bad_target : int
+	divisor    : float
+	value      : float
+
+targets :: table 4
+	weight : float
+
+out :: table 8
+	value : float
+
+state gate_hoist
+	enabled     := false
+	budget      := 2
+	count_hits  := 0
+	total       := 0.0
+	prune_value := -1.0
+
+reciprocal     :: 1.0 / items.divisor
+target_weight  :: targets[items.target].weight
+guarded_weight :: targets[items.bad_target].weight
+
+add_total ::
+	$total = total + $float
+
+spend ::
+	$total = total + $items.value
+	budget = budget - 1
+
+copy_out ::
+	$out.value = $float
+
+inc_hits ::
+	$int = int + 1
+
+// invariant gate wraps loop: when disabled, bad_target is never indexed
+guarded_weight ?enabled? |add_total| total
+
+// gate runs before head: inactive row with target = -1 or divisor = 0 is skipped cleanly
+target_weight ?items.active? |add_total| total
+reciprocal    ?items.active? ?items.divisor != 0? |add_total| total
+
+// non-invariant gates stay inside the loop
+items       ?budget > 0?    |spend|    total
+items.value ?out.added < 2? |copy_out| out
+
+// `.count` is a table scalar, not a row loop
+count_hits ?items.count > 0? |inc_hits| count_hits
+
+// removal tracking: untouched step, late-row removal, and early-row removal
+items ?items.value == prune_value? |remove| items

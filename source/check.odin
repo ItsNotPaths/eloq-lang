@@ -439,7 +439,7 @@ find_slot :: proc(procedure: ^Procedure, name: string) -> ^Slot {
 }
 
 // Every name read by an expression, not counting field names after a dot.
-// Given `program`, a table under an index is left out: `enemies[target]` is one row, not each row.
+// Given `program`, a table under an index or `.count`/`.added` is left out: those are not per row.
 gather_names :: proc(expression: ^ast.Expr, program: ^Program = nil) -> [dynamic]^ast.Ident {
 	names: [dynamic]^ast.Ident
 	gather :: proc(expression: ^ast.Expr, names: ^[dynamic]^ast.Ident, program: ^Program) {
@@ -448,6 +448,7 @@ gather_names :: proc(expression: ^ast.Expr, program: ^Program = nil) -> [dynamic
 		case ^ast.Ident:
 			append(names, node)
 		case ^ast.Selector_Expr:
+			if program != nil && table_named(program, node.expr) != nil && is_table_count(node.field.name) do return
 			gather(node.expr, names, program)
 		case ^ast.Index_Expr:
 			if program == nil || table_named(program, node.expr) == nil do gather(node.expr, names, program)

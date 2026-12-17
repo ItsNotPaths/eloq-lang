@@ -75,7 +75,10 @@ emit_program :: proc(program: ^Program, header_name: string) -> (header: string,
 	for field in program.fields {
 		emit_state_checks(out, field.type, fmt.aprintf("state->%s", field.name), field.location, "-1", 1)
 	}
-	for table in tables do fmt.sbprintf(out, "\tstate->%s.added = 0;\n", table.name)
+	for table in tables {
+		fmt.sbprintf(out, "\tstate->%s.added = 0;\n", table.name)
+		if table.removes do fmt.sbprintf(out, "\tint removed_from_%s = -1;\n", table.name)
+	}
 	emit_lines(program, out)
 	for table in tables do emit_row_changes(out, table)
 	fmt.sbprintf(out, "\treturn state->abends.count + state->abends.dropped;\n}}\n")
@@ -153,14 +156,15 @@ state_tables :: proc(program: ^Program) -> [dynamic]^Type {
 emit_row_changes :: proc(out: Output, table: ^Type) {
 	if table.appends do fmt.sbprintf(out, "\tstate->%s.count += state->%s.added;\n\tstate->%s.added = 0;\n", table.name, table.name, table.name)
 	if !table.removes do return
-	fmt.sbprintf(out, "\tfor (int row = 0; row < state->%s.count;) {{\n", table.name)
-	fmt.sbprintf(out, "\t\tif (!state->%s.removed[row]) {{\n\t\t\trow += 1;\n\t\t\tcontinue;\n\t\t}}\n", table.name)
-	fmt.sbprintf(out, "\t\tint last = --state->%s.count;\n", table.name)
+	fmt.sbprintf(out, "\tif (removed_from_%s >= 0) {{\n", table.name)
+	fmt.sbprintf(out, "\t\tfor (int row = removed_from_%s; row < state->%s.count;) {{\n", table.name, table.name)
+	fmt.sbprintf(out, "\t\t\tif (!state->%s.removed[row]) {{\n\t\t\t\trow += 1;\n\t\t\t\tcontinue;\n\t\t\t}}\n", table.name)
+	fmt.sbprintf(out, "\t\t\tint last = --state->%s.count;\n", table.name)
 	for column in table.fields {
-		fmt.sbprintf(out, "\t\tstate->%s.%s[row] = state->%s.%s[last];\n", table.name, column.name, table.name, column.name)
+		fmt.sbprintf(out, "\t\t\tstate->%s.%s[row] = state->%s.%s[last];\n", table.name, column.name, table.name, column.name)
 	}
-	fmt.sbprintf(out, "\t\tstate->%s.removed[row] = state->%s.removed[last];\n", table.name, table.name)
-	fmt.sbprintf(out, "\t\tstate->%s.removed[last] = 0;\n\t}}\n", table.name)
+	fmt.sbprintf(out, "\t\t\tstate->%s.removed[row] = state->%s.removed[last];\n", table.name, table.name)
+	fmt.sbprintf(out, "\t\t\tstate->%s.removed[last] = 0;\n\t\t}}\n\t}}\n", table.name)
 }
 
 // One row read out of the columns, as a struct.
@@ -576,7 +580,6 @@ emit_line :: proc(program: ^Program, out: Output, line: Line, number: int, cache
 	emitter := Line_Emitter{program = program, out = out, number = number, source_line = line.location.line, location = line.location, flow_is_row = line.row_table != nil && table_named(program, parts[0].expression) == line.row_table, indent = "\t\t", flow_count = 1, row_table = line.row_table, cached = cached}
 
 	fmt.sbprintf(out, "\t{{ // %s:%d\n", line.location.path, line.location.line)
-	line_indent := emitter.indent
 	if line.row_table != nil {
 		row_cached: map[string]bool
 		for name in cached do row_cached[name] = true
@@ -586,6 +589,36 @@ emit_line :: proc(program: ^Program, out: Output, line: Line, number: int, cache
 		}
 		emitter.cached = &row_cached
 	}
+	hoisted: map[int]bool
+	if line.row_table != nil && table_flow(program, parts) == nil {
+		for index in 1 ..< len(parts) {
+			if parts[index].kind != .Gate do break
+			if has_index_checks(program, &parts[index], line.row_table) || part_calls_index(program, &parts[index]) do break
+			if gate_is_invariant(program, &parts[index], line.access.writes) do hoisted[index] = true
+		}
+	}
+	hoist_indent := emitter.indent
+	remaining: [dynamic]Part
+	if len(hoisted) > 0 {
+		fmt.sbprintf(out, "%sif (", emitter.indent)
+		first := true
+		for index in 1 ..< len(parts) {
+			if !hoisted[index] do continue
+			if !first do fmt.sbprintf(out, " && ")
+			first = false
+			scope := Scope{parsed = &parts[index].parsed, cached = emitter.cached}
+			fmt.sbprintf(out, "(")
+			emit_expression(program, &scope, out, parts[index].expression, nil)
+			fmt.sbprintf(out, ")")
+		}
+		fmt.sbprintf(out, ") {{\n")
+		emitter.indent = strings.concatenate({emitter.indent, "\t"})
+		for part, index in parts {
+			if !hoisted[index] do append(&remaining, part)
+		}
+		parts = remaining[:]
+	}
+	line_indent := emitter.indent
 	if line.repeat_count > 0 {
 		fmt.sbprintf(out, "%sfor (int pass = 0; pass < %d; pass += 1) {{\n", emitter.indent, line.repeat_count)
 		emitter.indent = strings.concatenate({emitter.indent, "\t"})
@@ -609,7 +642,65 @@ emit_line :: proc(program: ^Program, out: Output, line: Line, number: int, cache
 	}
 	if line.repeat_count > 0 do fmt.sbprintf(out, "%s}}\n", line_indent)
 	if line.row_table == nil && line_end != "" do fmt.sbprintf(out, "%s%s", line_indent, line_end)
+	if len(hoisted) > 0 do fmt.sbprintf(out, "%s}}\n", hoist_indent)
 	fmt.sbprintf(out, "\t}}\n")
+}
+
+uses_flow :: proc(expression: ^ast.Expr) -> bool {
+	for name in gather_names(expression) {
+		if name.name == FLOW_NAME do return true
+	}
+	return false
+}
+
+has_index_checks :: proc(program: ^Program, part: ^Part, row_table: ^Type) -> bool {
+	scope := Scope{parsed = &part.parsed, row_table = row_table}
+	checks: [dynamic]Index_Check
+	gather_index_checks(program, &scope, part.expression, &checks)
+	return len(checks) > 0
+}
+
+reads_written_added :: proc(program: ^Program, expression: ^ast.Expr, writes: map[string]bool) -> bool {
+	if expression == nil do return false
+	#partial switch node in expression.derived {
+	case ^ast.Selector_Expr:
+		if table := table_named(program, node.expr); table != nil && node.field.name == "added" {
+			return writes[column_name(table, "added")]
+		}
+		return reads_written_added(program, node.expr, writes)
+	case ^ast.Index_Expr:
+		return reads_written_added(program, node.expr, writes) || reads_written_added(program, node.index, writes)
+	case ^ast.Paren_Expr:
+		return reads_written_added(program, node.expr, writes)
+	case ^ast.Unary_Expr:
+		return reads_written_added(program, node.expr, writes)
+	case ^ast.Binary_Expr:
+		return reads_written_added(program, node.left, writes) || reads_written_added(program, node.right, writes)
+	case ^ast.Comp_Lit:
+		for element in node.elems {
+			if reads_written_added(program, element, writes) do return true
+		}
+	case ^ast.Field_Value:
+		return reads_written_added(program, node.value, writes)
+	}
+	return false
+}
+
+// A gate that does not read the flow, the row, or anything the line writes holds
+// the same answer for every row and pass, so it can wrap the loop instead.
+gate_is_invariant :: proc(program: ^Program, part: ^Part, writes: map[string]bool) -> bool {
+	if part.kind != .Gate || uses_flow(part.expression) || reads_written_added(program, part.expression, writes) do return false
+	for name in gather_names(part.expression, program) {
+		#partial switch found in program.names[name.name] {
+		case ^Field:
+			if found.type.kind == .Table || writes[found.name] do return false
+		case ^Definition:
+			if found.row_table != nil || overlaps(found.access.reads, writes) do return false
+		case ^Match:
+			if found.row_table != nil || overlaps(found.access.reads, writes) do return false
+		}
+	}
+	return true
 }
 
 emit_flow :: proc(emitter: ^Line_Emitter, parts: []Part) {
@@ -620,6 +711,15 @@ emit_flow :: proc(emitter: ^Line_Emitter, parts: []Part) {
 			break
 		}
 	}
+	// Gates right after the head that do not read the flow run first, skipping the
+	// head (and its row copy or math) on rows that fail the gate.
+	first_using_flow := 1
+	for first_using_flow < len(parts) && parts[first_using_flow].kind == .Gate && !uses_flow(parts[first_using_flow].expression) {
+		first_using_flow += 1
+	}
+	for index in 1 ..< first_using_flow {
+		emit_gate(emitter, &parts[index])
+	}
 	scope := Scope{parsed = &parts[0].parsed, row_table = emitter.row_table, cached = emitter.cached}
 	flow := default_type(type_of(program, &scope, parts[0].expression))
 	emitter.has_line_end ||= emit_index_checks(program, &scope, out, emitter.indent, {parts[0].expression}, emitter_row(emitter), line_skip(emitter))
@@ -627,7 +727,18 @@ emit_flow :: proc(emitter: ^Line_Emitter, parts: []Part) {
 	emit_expression(program, &scope, out, parts[0].expression, flow)
 	fmt.sbprintf(out, ";\n")
 	emit_codes_check(emitter, &parts[0])
-	emit_parts(emitter, parts[1:], flow, "flow_1", nil)
+	emit_parts(emitter, parts[first_using_flow:], flow, "flow_1", nil)
+}
+
+emit_gate :: proc(emitter: ^Line_Emitter, part: ^Part) {
+	program, out, indent := emitter.program, emitter.out, emitter.indent
+	scope := Scope{parsed = &part.parsed, row_table = emitter.row_table, cached = emitter.cached}
+	emitter.has_line_end ||= emit_index_checks(program, &scope, out, indent, {part.expression}, emitter_row(emitter), line_skip(emitter))
+	fmt.sbprintf(out, "%sif (!(", indent)
+	emit_expression(program, &scope, out, part.expression, nil)
+	fmt.sbprintf(out, ")) goto line_%d_end;\n", emitter.number)
+	emitter.has_line_end = true
+	emit_codes_check(emitter, part)
 }
 
 // Mirrors check_parts. Returns the flow variable after the parts.
@@ -680,6 +791,7 @@ emit_parts :: proc(emitter: ^Line_Emitter, parts: []Part, flow: ^Type, flow_vari
 			}
 			if part.name == "remove" {
 				fmt.sbprintf(out, "%sstate->%s.removed[row] = 1;\n", indent, emitter.row_table.name)
+				fmt.sbprintf(out, "%sif (removed_from_%s < 0 || row < removed_from_%s) removed_from_%s = row;\n", indent, emitter.row_table.name, emitter.row_table.name, emitter.row_table.name)
 				continue
 			}
 			#partial switch found in program.names[part.name] {

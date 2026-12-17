@@ -149,6 +149,7 @@ state_tables :: proc(program: ^Program) -> [dynamic]^Type {
 
 // Rows added or removed during the step land here: new rows count, then removed
 // rows are swapped out for the last row.
+// (hole typed-indexes :tags (tables types) :sev gap) an index column is a plain int; a removal moves the last row and leaves indexes to it wrong, with no code.
 emit_row_changes :: proc(out: Output, table: ^Type) {
 	if table.appends do fmt.sbprintf(out, "\tstate->%s.count += state->%s.added;\n\tstate->%s.added = 0;\n", table.name, table.name, table.name)
 	if !table.removes do return

@@ -1,0 +1,11 @@
+// A state larger than the stack.
+grains :: table 8388608
+	weight : float
+
+state large_state
+	total := 1.0
+
+add_to_total ::
+	total = total + $float
+
+grains.weight |add_to_total| grains.weight

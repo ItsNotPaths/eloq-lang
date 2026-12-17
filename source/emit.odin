@@ -62,7 +62,7 @@ emit_program :: proc(program: ^Program, header_name: string) -> (header: string,
 		}
 	}
 
-	fmt.sbprintf(out, "\nvoid %s_init(%s *restrict state) {{\n\t*state = (%s){{0}};\n", program.state_name, state_type, state_type)
+	fmt.sbprintf(out, "\nvoid %s_init(%s *restrict state) {{\n\tmemset(state, 0, sizeof *state);\n", program.state_name, state_type)
 	for field in program.fields {
 		if field.initial == nil do continue
 		scope := Scope{parsed = &field.parsed}

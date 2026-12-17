@@ -1,0 +1,25 @@
+// Each repeat pass covers the whole table before the next pass starts.
+nodes :: table 4
+	heat : float
+
+links :: table 4
+	from : int
+	to   : int
+
+state chain
+	gate_open := false
+
+nudge :: foreign "nudge" nodes |proc| nodes
+
+pass_on ::
+	nodes[$links.to].heat = nodes[links.to].heat + nodes[links.from].heat
+
+cool ::
+	$float = float - 1
+
+hot :: nodes.heat > 0
+
+repeat 2 links      |pass_on| links
+repeat 4 nodes.heat ?hot? |cool| nodes.heat
+repeat 3 nodes      |nudge| nodes
+nodes               |nudge| ?gate_open? nodes

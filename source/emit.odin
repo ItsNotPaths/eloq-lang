@@ -569,17 +569,13 @@ Line_Emitter :: struct {
 }
 
 // A line over a table is a loop over its rows. A gate skips to the next row.
+// `repeat` wraps the whole line, so each pass sees what the last one did to every row.
 emit_line :: proc(program: ^Program, out: Output, line: Line, number: int, cached: ^map[string]bool) {
 	parts := line.parts[:]
 	emitter := Line_Emitter{program = program, out = out, number = number, source_line = line.location.line, location = line.location, flow_is_row = line.row_table != nil && table_named(program, parts[0].expression) == line.row_table, indent = "\t\t", flow_count = 1, row_table = line.row_table, cached = cached}
 
 	fmt.sbprintf(out, "\t{{ // %s:%d\n", line.location.path, line.location.line)
-	if table := table_flow(program, parts); table != nil {
-		emit_parts(&emitter, parts[1:], table, fmt.aprintf("&state->%s", table.name), nil)
-		fmt.sbprintf(out, "\t}}\n")
-		return
-	}
-	outer_indent := emitter.indent
+	line_indent := emitter.indent
 	if line.row_table != nil {
 		row_cached: map[string]bool
 		for name in cached do row_cached[name] = true
@@ -589,34 +585,48 @@ emit_line :: proc(program: ^Program, out: Output, line: Line, number: int, cache
 		}
 		emitter.cached = &row_cached
 	}
-	if line.row_table != nil {
-		fmt.sbprintf(out, "%sfor (int row = 0; row < state->%s.count; row += 1) {{\n", emitter.indent, line.row_table.name)
-		emitter.indent = strings.concatenate({emitter.indent, "\t"})
-	}
-	loop_indent := emitter.indent
 	if line.repeat_count > 0 {
 		fmt.sbprintf(out, "%sfor (int pass = 0; pass < %d; pass += 1) {{\n", emitter.indent, line.repeat_count)
 		emitter.indent = strings.concatenate({emitter.indent, "\t"})
 	}
+	pass_indent := emitter.indent
+	if line.row_table != nil {
+		fmt.sbprintf(out, "%sfor (int row = 0; row < state->%s.count; row += 1) {{\n", emitter.indent, line.row_table.name)
+		emitter.indent = strings.concatenate({emitter.indent, "\t"})
+	}
+	if table := table_flow(program, parts); table != nil {
+		emit_parts(&emitter, parts[1:], table, fmt.aprintf("&state->%s", table.name), nil)
+	} else {
+		emit_flow(&emitter, parts)
+	}
+
+	// A failed gate ends this row's turn, or every pass when there are no rows.
+	line_end := fmt.aprintf("line_%d_end:;\n", number) if emitter.has_line_end else ""
+	if line.row_table != nil {
+		if line_end != "" do fmt.sbprintf(out, "%s\t%s", pass_indent, line_end)
+		fmt.sbprintf(out, "%s}}\n", pass_indent)
+	}
+	if line.repeat_count > 0 do fmt.sbprintf(out, "%s}}\n", line_indent)
+	if line.row_table == nil && line_end != "" do fmt.sbprintf(out, "%s%s", line_indent, line_end)
+	fmt.sbprintf(out, "\t}}\n")
+}
+
+emit_flow :: proc(emitter: ^Line_Emitter, parts: []Part) {
+	program, out := emitter.program, emitter.out
 	for &part in parts {
 		if part_calls_index(program, &part) {
 			fmt.sbprintf(out, "%sint codes_before = state->abends.count + state->abends.dropped;\n", emitter.indent)
 			break
 		}
 	}
-	scope := Scope{parsed = &parts[0].parsed, row_table = line.row_table, cached = cached}
+	scope := Scope{parsed = &parts[0].parsed, row_table = emitter.row_table, cached = emitter.cached}
 	flow := default_type(type_of(program, &scope, parts[0].expression))
-	emitter.has_line_end ||= emit_index_checks(program, &scope, out, emitter.indent, {parts[0].expression}, emitter_row(&emitter), line_skip(&emitter))
+	emitter.has_line_end ||= emit_index_checks(program, &scope, out, emitter.indent, {parts[0].expression}, emitter_row(emitter), line_skip(emitter))
 	fmt.sbprintf(out, "%s%s flow_1 = ", emitter.indent, c_type_name(flow))
 	emit_expression(program, &scope, out, parts[0].expression, flow)
 	fmt.sbprintf(out, ";\n")
-	emit_codes_check(&emitter, &parts[0])
-	emit_parts(&emitter, parts[1:], flow, "flow_1", nil)
-
-	if line.repeat_count > 0 do fmt.sbprintf(out, "%s}}\n", loop_indent)
-	if emitter.has_line_end do fmt.sbprintf(out, "%sline_%d_end:;\n", loop_indent, number)
-	if line.row_table != nil do fmt.sbprintf(out, "%s}}\n", outer_indent)
-	fmt.sbprintf(out, "\t}}\n")
+	emit_codes_check(emitter, &parts[0])
+	emit_parts(emitter, parts[1:], flow, "flow_1", nil)
 }
 
 // Mirrors check_parts. Returns the flow variable after the parts.

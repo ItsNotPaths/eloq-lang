@@ -1,0 +1,17 @@
+// `<table>.row` gives the current row index inside a table loop.
+items :: table 8
+	active : bool
+	value  : int
+
+state table_row
+	last_active := -1
+	sum_rows    := 0
+
+next_row :: items.row + 1
+
+add_int ::
+	$sum_rows = sum_rows + $int
+
+items.row ?items.active? last_active
+next_row  ?items.active? |add_int| sum_rows
+items.row items.value

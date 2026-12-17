@@ -298,7 +298,7 @@ add_table :: proc(program: ^Program, name: string, header: string, item: Item) {
 	if is_number && capacity < 1 do fail(location, "a table needs a positive capacity: %s :: table 512", name)
 	columns := parse_fields(item)
 	for column in columns {
-		if is_table_count(column.name) || column.name == "removed" do fail(column.location, "%s is kept for the table itself", column.name)
+		if is_table_count(column.name) || column.name == "removed" || column.name == "row" do fail(column.location, "%s is kept for the table itself", column.name)
 	}
 	row := new_clone(Type{name = strings.concatenate({strings.to_ada_case(name), "_Row"}), kind = .Struct, location = location, fields = columns})
 	add_type(program, row)

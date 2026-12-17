@@ -765,6 +765,11 @@ check_match :: proc(program: ^Program, match: ^Match) {
 }
 
 check_target :: proc(program: ^Program, scope: ^Scope, expression: ^ast.Expr, location: Location) {
+	if selector, is_selector := expression.derived.(^ast.Selector_Expr); is_selector {
+		if table := table_named(program, selector.expr); table != nil && (is_table_count(selector.field.name) || selector.field.name == "row") {
+			fail(location, "cannot write to %s.%s", table.name, selector.field.name)
+		}
+	}
 	root := root_name(expression)
 	if root == nil do fail(location, "cannot write to this")
 	if _, is_field := program.names[root.name].(^Field); !is_field {
@@ -897,6 +902,7 @@ type_of :: proc(program: ^Program, scope: ^Scope, expression: ^ast.Expr) -> ^Typ
 			note_read(scope, column_name(table, node.field.name))
 			if is_table_count(node.field.name) do return builtin_type("int")
 			use_row(scope, table, location)
+			if node.field.name == "row" do return builtin_type("int")
 			return struct_field(table.row, node.field.name, location).type
 		}
 		base := type_of(program, scope, node.expr)

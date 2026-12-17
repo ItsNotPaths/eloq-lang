@@ -42,15 +42,18 @@ emit_program :: proc(program: ^Program, header_name: string) -> (header: string,
 	}
 	for definition in values {
 		scope := Scope{parsed = &definition.parsed, row_table = definition.row_table}
-		fmt.sbprintf(out, "\n%s {{\n", value_signature(definition.name, definition.type, definition.row_table, writes_state(definition.access), state_type))
-		emit_index_checks(program, &scope, out, "\t", {definition.expression}, table_row(definition.row_table), zero_return(definition.type))
+		body_builder := strings.builder_make()
+		emit_index_checks(program, &scope, &body_builder, "\t", {definition.expression}, table_row(definition.row_table), zero_return(definition.type))
 		if len(definition.pipe) > 0 {
-			emit_value_pipe(program, &scope, out, definition)
-			continue
+			emit_value_pipe(program, &scope, &body_builder, definition)
+		} else {
+			fmt.sbprintf(&body_builder, "\treturn ")
+			emit_expression(program, &scope, &body_builder, definition.expression, definition.type)
+			fmt.sbprintf(&body_builder, ";\n}}\n")
 		}
-		fmt.sbprintf(out, "\treturn ")
-		emit_expression(program, &scope, out, definition.expression, definition.type)
-		fmt.sbprintf(out, ";\n}}\n")
+		body := strings.to_string(body_builder)
+		uses_state := strings.contains(body, "state->") || strings.contains(body, "(state")
+		fmt.sbprintf(out, "\n%s {{\n%s%s", value_signature(definition.name, definition.type, definition.row_table, writes_state(definition.access), state_type), "" if uses_state else "\t(void)state;\n", body)
 	}
 	for match in value_matches do emit_value_match(program, out, match, state_type)
 	for procedure in program.procedures {
@@ -210,7 +213,7 @@ reads_column :: proc(program: ^Program, scope: ^Scope, expression: ^ast.Expr) ->
 	if !ok do return false
 	if indexed, is_indexed := selector.expr.derived.(^ast.Index_Expr); is_indexed do return is_table_index(program, scope, indexed)
 	table := table_named(program, selector.expr)
-	return table != nil && find_slot(scope.procedure, table.name) == nil && !is_table_count(selector.field.name)
+	return table != nil && find_slot(scope.procedure, table.name) == nil && !is_table_count(selector.field.name) && selector.field.name != "row"
 }
 
 c_type_name :: proc(type: ^Type) -> string {
@@ -1089,6 +1092,10 @@ emit_expression :: proc(program: ^Program, scope: ^Scope, out: Output, expressio
 			return
 		}
 		if table := table_named(program, node.expr); table != nil && find_slot(scope.procedure, table.name) == nil {
+			if node.field.name == "row" {
+				fmt.sbprintf(out, "row")
+				return
+			}
 			fmt.sbprintf(out, "state->%s.%s%s", table.name, node.field.name, "" if is_table_count(node.field.name) else "[row]")
 			emit_element(out, type, element)
 			return

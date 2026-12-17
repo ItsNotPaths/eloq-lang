@@ -321,9 +321,10 @@ check_procedure :: proc(program: ^Program, procedure: ^Procedure) {
 		if len(assignment.lhs) != 1 || len(assignment.rhs) != 1 {
 			fail(node_location(&scope, statement), "assign one value at a time")
 		}
-		for name in gather_names(assignment.lhs[0]) do mark_slot(procedure, &scope, name, false)
-		for name in gather_names(assignment.rhs[0]) do mark_slot(procedure, &scope, name, true)
 		target := root_name(assignment.lhs[0])
+		// names in the target's indexes are read
+		for name in gather_names(assignment.lhs[0]) do mark_slot(procedure, &scope, name, name != target)
+		for name in gather_names(assignment.rhs[0]) do mark_slot(procedure, &scope, name, true)
 		mark_slot(procedure, &scope, target, assignment.op.text != "=", true)
 	}
 

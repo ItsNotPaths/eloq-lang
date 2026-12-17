@@ -1,0 +1,22 @@
+// A slot used only inside the index a proc writes to.
+holes :: table 4
+	reach : float
+
+links :: table 4
+	from : int
+	to   : int
+
+state index_only_slot
+	target := 2
+
+clear_start ::
+	holes[$links.from].reach = 0
+
+clear_end ::
+	holes[$links.to].reach = 0
+
+clear_one ::
+	holes[$int].reach = 5
+
+links  |clear_start| |clear_end| links
+target |clear_one| target

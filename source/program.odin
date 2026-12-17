@@ -129,6 +129,13 @@ Name :: union {
 	^Match,
 }
 
+Gate_Block :: struct {
+	location: Location,
+	gates:    [dynamic]Part,
+	access:   Access,
+	writes:   map[string]bool,
+}
+
 Program :: struct {
 	state_name:     string,
 	state_location: Location,
@@ -138,6 +145,7 @@ Program :: struct {
 	definitions:    [dynamic]^Definition,
 	procedures:     [dynamic]^Procedure,
 	matches:        [dynamic]^Match,
+	blocks:         [dynamic]Gate_Block,
 	lines:          [dynamic]Line,
 }
 
@@ -195,12 +203,34 @@ build_program :: proc(items: []Item) -> Program {
 			add_definition(&program, item)
 		case strings.contains(text, ":"):
 			add_declaration(&program, text, item.header)
+		case (strings.has_prefix(text, "?") || strings.has_prefix(text, GATE_OPENER)) && len(body_entries(item)) > 0:
+			add_gate_block(&program, item)
 		case:
 			append(&program.lines, parse_line(item.header))
 		}
 	}
 	if program.state_name == "" do fail({items[0].header.path, 1}, "no state declared")
 	return program
+}
+
+add_gate_block :: proc(program: ^Program, item: Item) {
+	header := parse_line(item.header)
+	if header.repeat_count > 0 || len(header.parts) == 0 {
+		fail(item.header, "a gate block header holds gates only")
+	}
+	for part in header.parts {
+		if part.kind != .Gate do fail(item.header, "a gate block header holds gates only")
+	}
+	append(&program.blocks, Gate_Block{location = item.header.location, gates = header.parts})
+	block_id := len(program.blocks)
+	for entry in body_entries(item) {
+		line := parse_line(entry)
+		if leading_gate_count(line.parts[:]) == len(line.parts) {
+			fail(entry, "gate blocks cannot be nested; chain gates inline")
+		}
+		line.block = block_id
+		append(&program.lines, line)
+	}
 }
 
 // `target_distance :: enemies[target].position |offset| |length|`: no destination, the last flow is the value.

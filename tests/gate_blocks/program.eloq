@@ -1,0 +1,32 @@
+// Single-indent gate blocks wrap multiple lines under one check.
+items :: table 8
+	value : int
+
+state gate_blocks
+	active   := false
+	run_sum  := false
+	bonus    := 2
+	score    := 0
+	after    := 0
+	sum      := 0
+
+doubled :: score * 2
+scaled  :: bonus * 10
+
+add_score ::
+	$int = int + score
+
+add_sum ::
+	$sum = sum + $int
+
+?active?
+	10 score
+	false active
+	scaled after
+
+?run_sum? ?bonus > 0?
+	items.value |add_sum| sum
+
+// must see updated score (20) when block ran, and must recompute scaled (20) even when block was skipped
+doubled score
+scaled  |add_score| after

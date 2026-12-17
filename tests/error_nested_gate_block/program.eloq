@@ -1,0 +1,8 @@
+state bad
+	a := true
+	b := true
+	x := 0
+
+?a?
+	?b?
+		1 x

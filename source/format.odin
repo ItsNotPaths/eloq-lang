@@ -50,6 +50,8 @@ format_kinds :: proc(lines: []Source_Line) -> [dynamic]Format_Kind {
 			_, separator, rest := strings.partition(text, "::")
 			rest = strings.trim_space(rest)
 			switch {
+			case separator == "" && (strings.has_prefix(text, "?") || strings.has_prefix(text, GATE_OPENER)):
+				kind = .Match
 			case separator == "":
 				kind = .Plain
 			case strings.has_prefix(rest, "?"), strings.has_prefix(rest, GATE_OPENER):

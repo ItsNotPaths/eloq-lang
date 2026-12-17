@@ -99,6 +99,7 @@ Line :: struct {
 	location:     Location,
 	repeat_count: int, // 0 runs once
 	row_table:    ^Type, // runs once per row of this table
+	block:        int, // 1-based index into program.blocks, or 0
 	access:       Access,
 	parts:        [dynamic]Part,
 }

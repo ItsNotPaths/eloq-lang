@@ -127,7 +127,15 @@ check_program :: proc(program: ^Program) {
 		if first, ok := name.(^Procedure); ok do check_overloads(first)
 	}
 	for match in program.matches do check_match(program, match)
-	for &line in program.lines do check_line(program, &line)
+	for &block in program.blocks {
+		check_leading_gates(program, block.gates[:], nil, &block.access, block.location)
+	}
+	for &line in program.lines {
+		check_line(program, &line)
+		if line.block > 0 {
+			for name in line.access.writes do program.blocks[line.block - 1].writes[name] = true
+		}
+	}
 }
 
 // Procs defined by a pipe are written in place where they are used.

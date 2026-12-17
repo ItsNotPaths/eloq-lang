@@ -506,25 +506,73 @@ emit_lines :: proc(program: ^Program, out: Output) {
 	body := strings.builder_make()
 	current: map[string]bool
 	locals: map[string]bool
-	for line, index in program.lines {
-		cached := cached_values(program, line.access)
-		for name in sorted_names(cached) {
+	for index := 0; index < len(program.lines); {
+		block_id := program.lines[index].block
+		if block_id == 0 {
+			emit_step_line(program, &body, program.lines[index], index + 1, "\t", &current, &locals)
+			index += 1
+			continue
+		}
+		end := index
+		for end < len(program.lines) && program.lines[end].block == block_id do end += 1
+		block := &program.blocks[block_id - 1]
+		block_cached := cached_values(program, block.access)
+		for name in sorted_names(block_cached) {
 			if current[name] do continue
 			current[name] = true
 			locals[name] = true
 			fmt.sbprintf(&body, "\tcached_%s = value_%s(state);\n", name, name)
 		}
-		emit_line(program, &body, line, index + 1, &cached)
+		fmt.sbprintf(&body, "\t{{ // %s:%d\n", block.location.path, block.location.line)
+		skip := fmt.aprintf("if (state->abends.stop_on_abcont) return stop_step(state); else goto block_%d_end;", block_id)
+		for &gate in block.gates {
+			if part_calls_index(program, &gate) {
+				fmt.sbprintf(&body, "\t\tint codes_before = state->abends.count + state->abends.dropped;\n")
+				break
+			}
+		}
+		for &gate in block.gates {
+			scope := Scope{parsed = &gate.parsed, cached = &block_cached}
+			emit_index_checks(program, &scope, &body, "\t\t", {gate.expression}, "-1", skip)
+			fmt.sbprintf(&body, "\t\tif (!(")
+			emit_expression(program, &scope, &body, gate.expression, nil)
+			fmt.sbprintf(&body, ")) goto block_%d_end;\n", block_id)
+			if part_calls_index(program, &gate) {
+				fmt.sbprintf(&body, "\t\tif (state->abends.count + state->abends.dropped != codes_before) {{\n\t\t\t%s\n\t\t}}\n", skip)
+			}
+		}
+		inner_current: map[string]bool
+		for name in current do inner_current[name] = true
+		for line_index in index ..< end {
+			emit_step_line(program, &body, program.lines[line_index], line_index + 1, "\t\t", &inner_current, &locals)
+		}
+		fmt.sbprintf(&body, "\t\tblock_%d_end:;\n\t}}\n", block_id)
 		for name in sorted_names(current) {
 			value, _, _ := step_value(program, name)
-			if overlaps(value.reads, line.access.writes) do delete_key(&current, name)
+			if overlaps(value.reads, block.writes) do delete_key(&current, name)
 		}
+		index = end
 	}
 	for name in sorted_names(locals) {
 		_, type, _ := step_value(program, name)
 		fmt.sbprintf(out, "\t%s cached_%s;\n", c_type_name(type), name)
 	}
 	strings.write_string(out, strings.to_string(body))
+}
+
+emit_step_line :: proc(program: ^Program, out: Output, line: Line, number: int, indent: string, current, locals: ^map[string]bool) {
+	cached := cached_values(program, line.access)
+	for name in sorted_names(cached) {
+		if current[name] do continue
+		current[name] = true
+		locals[name] = true
+		fmt.sbprintf(out, "%scached_%s = value_%s(state);\n", indent, name, name)
+	}
+	emit_line(program, out, line, number, &cached)
+	for name in sorted_names(current^) {
+		value, _, _ := step_value(program, name)
+		if overlaps(value.reads, line.access.writes) do delete_key(current, name)
+	}
 }
 
 emit_procedure :: proc(program: ^Program, output: Output, procedure: ^Procedure, state_type: string) {

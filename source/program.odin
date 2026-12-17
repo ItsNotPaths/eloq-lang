@@ -284,7 +284,7 @@ parse_fields :: proc(item: Item) -> [dynamic]^Field {
 	for entry in body_entries(item) {
 		field_name, _, type_text := strings.partition(entry.text, ":")
 		type_expression, parsed := parse_expression(strings.trim_space(type_text), entry)
-		append(&fields, new_clone(Field{name = strings.trim_space(field_name), location = entry, type_expression = type_expression, parsed = parsed}))
+		append(&fields, new_clone(Field{name = strings.trim_space(field_name), location = entry.location, type_expression = type_expression, parsed = parsed}))
 	}
 	return fields
 }

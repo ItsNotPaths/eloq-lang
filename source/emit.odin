@@ -580,7 +580,8 @@ Line_Emitter :: struct {
 // `repeat` wraps the whole line, so each pass sees what the last one did to every row.
 emit_line :: proc(program: ^Program, out: Output, line: Line, number: int, cached: ^map[string]bool) {
 	parts := line.parts[:]
-	emitter := Line_Emitter{program = program, out = out, number = number, source_line = line.location.line, location = line.location, flow_is_row = line.row_table != nil && table_named(program, parts[0].expression) == line.row_table, indent = "\t\t", flow_count = 1, row_table = line.row_table, cached = cached}
+	head := leading_gate_count(parts)
+	emitter := Line_Emitter{program = program, out = out, number = number, source_line = line.location.line, location = line.location, flow_is_row = line.row_table != nil && parts[head].kind == .Data && table_named(program, parts[head].expression) == line.row_table, indent = "\t\t", flow_count = 1, row_table = line.row_table, cached = cached}
 
 	fmt.sbprintf(out, "\t{{ // %s:%d\n", line.location.path, line.location.line)
 	if line.row_table != nil {
@@ -594,7 +595,11 @@ emit_line :: proc(program: ^Program, out: Output, line: Line, number: int, cache
 	}
 	hoisted: map[int]bool
 	if line.row_table != nil && table_flow(program, parts) == nil {
-		for index in 1 ..< len(parts) {
+		for index in 0 ..< len(parts) {
+			if index == head {
+				if parts[head].kind != .Data do break
+				continue
+			}
 			if parts[index].kind != .Gate do break
 			if has_index_checks(program, &parts[index], line.row_table) || part_calls_index(program, &parts[index]) do break
 			if gate_is_invariant(program, &parts[index], line.access.writes) do hoisted[index] = true
@@ -605,7 +610,7 @@ emit_line :: proc(program: ^Program, out: Output, line: Line, number: int, cache
 	if len(hoisted) > 0 {
 		fmt.sbprintf(out, "%sif (", emitter.indent)
 		first := true
-		for index in 1 ..< len(parts) {
+		for index in 0 ..< len(parts) {
 			if !hoisted[index] do continue
 			if !first do fmt.sbprintf(out, " && ")
 			first = false
@@ -620,6 +625,7 @@ emit_line :: proc(program: ^Program, out: Output, line: Line, number: int, cache
 			if !hoisted[index] do append(&remaining, part)
 		}
 		parts = remaining[:]
+		head = leading_gate_count(parts)
 	}
 	line_indent := emitter.indent
 	if line.repeat_count > 0 {
@@ -632,9 +638,16 @@ emit_line :: proc(program: ^Program, out: Output, line: Line, number: int, cache
 		emitter.indent = strings.concatenate({emitter.indent, "\t"})
 	}
 	if table := table_flow(program, parts); table != nil {
-		emit_parts(&emitter, parts[1:], table, fmt.aprintf("&state->%s", table.name), nil)
+		for &part in parts[:head] {
+			if part_calls_index(program, &part) {
+				fmt.sbprintf(out, "%sint codes_before = state->abends.count + state->abends.dropped;\n", emitter.indent)
+				break
+			}
+		}
+		for index in 0 ..< head do emit_gate(&emitter, &parts[index])
+		emit_parts(&emitter, parts[head + 1:], table, fmt.aprintf("&state->%s", table.name), nil)
 	} else {
-		emit_flow(&emitter, parts)
+		emit_flow(&emitter, parts, head)
 	}
 
 	// A failed gate ends this row's turn, or every pass when there are no rows.
@@ -647,13 +660,6 @@ emit_line :: proc(program: ^Program, out: Output, line: Line, number: int, cache
 	if line.row_table == nil && line_end != "" do fmt.sbprintf(out, "%s%s", line_indent, line_end)
 	if len(hoisted) > 0 do fmt.sbprintf(out, "%s}}\n", hoist_indent)
 	fmt.sbprintf(out, "\t}}\n")
-}
-
-uses_flow :: proc(expression: ^ast.Expr) -> bool {
-	for name in gather_names(expression) {
-		if name.name == FLOW_NAME do return true
-	}
-	return false
 }
 
 has_index_checks :: proc(program: ^Program, part: ^Part, row_table: ^Type) -> bool {
@@ -706,7 +712,7 @@ gate_is_invariant :: proc(program: ^Program, part: ^Part, writes: map[string]boo
 	return true
 }
 
-emit_flow :: proc(emitter: ^Line_Emitter, parts: []Part) {
+emit_flow :: proc(emitter: ^Line_Emitter, parts: []Part, head: int) {
 	program, out := emitter.program, emitter.out
 	for &part in parts {
 		if part_calls_index(program, &part) {
@@ -714,22 +720,42 @@ emit_flow :: proc(emitter: ^Line_Emitter, parts: []Part) {
 			break
 		}
 	}
-	// Gates right after the head that do not read the flow run first, skipping the
-	// head (and its row copy or math) on rows that fail the gate.
-	first_using_flow := 1
+	for index in 0 ..< head do emit_gate(emitter, &parts[index])
+	if parts[head].kind == .Procedure {
+		procedure := program.names[parts[head].name].(^Procedure)
+		destination := destination_of(parts[head + 1:], nil)
+		slot_arg: string
+		if destination != nil && !destination.appends {
+			dest_scope := Scope{parsed = &destination.parsed, row_table = emitter.row_table, cached = emitter.cached}
+			emitter.has_line_end ||= emit_index_checks(program, &dest_scope, out, emitter.indent, {destination.expression}, emitter_row(emitter), line_skip(emitter))
+			builder := strings.builder_make()
+			emit_expression(program, &dest_scope, &builder, destination.expression, nil)
+			slot_arg = strings.to_string(builder)
+		} else {
+			slot_arg = fmt.aprintf("(%s){{0}}", c_type_name(procedure.output.type))
+		}
+		call := procedure_call(program, procedure, slot_arg, destination, emitter.row_table, emitter.cached)
+		fmt.sbprintf(out, "%s%s flow_1 = %s;\n", emitter.indent, c_type_name(procedure.output.type), call)
+		emit_codes_check(emitter, &parts[head])
+		emit_parts(emitter, parts[head + 1:], procedure.output.type, "flow_1", nil)
+		return
+	}
+	// Gates right after a data head that do not read the flow run first, skipping
+	// the head (and its row copy or math) on rows that fail the gate.
+	first_using_flow := head + 1
 	for first_using_flow < len(parts) && parts[first_using_flow].kind == .Gate && !uses_flow(parts[first_using_flow].expression) {
 		first_using_flow += 1
 	}
-	for index in 1 ..< first_using_flow {
+	for index in head + 1 ..< first_using_flow {
 		emit_gate(emitter, &parts[index])
 	}
-	scope := Scope{parsed = &parts[0].parsed, row_table = emitter.row_table, cached = emitter.cached}
-	flow := default_type(type_of(program, &scope, parts[0].expression))
-	emitter.has_line_end ||= emit_index_checks(program, &scope, out, emitter.indent, {parts[0].expression}, emitter_row(emitter), line_skip(emitter))
+	scope := Scope{parsed = &parts[head].parsed, row_table = emitter.row_table, cached = emitter.cached}
+	flow := default_type(type_of(program, &scope, parts[head].expression))
+	emitter.has_line_end ||= emit_index_checks(program, &scope, out, emitter.indent, {parts[head].expression}, emitter_row(emitter), line_skip(emitter))
 	fmt.sbprintf(out, "%s%s flow_1 = ", emitter.indent, c_type_name(flow))
-	emit_expression(program, &scope, out, parts[0].expression, flow)
+	emit_expression(program, &scope, out, parts[head].expression, flow)
 	fmt.sbprintf(out, ";\n")
-	emit_codes_check(emitter, &parts[0])
+	emit_codes_check(emitter, &parts[head])
 	emit_parts(emitter, parts[first_using_flow:], flow, "flow_1", nil)
 }
 

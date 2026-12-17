@@ -1,0 +1,36 @@
+// Lines can start with leading gates and zero-input producer procs.
+items :: table 8
+	active : bool
+	value  : int
+
+Box :: struct
+	a : int
+	b : int
+
+state leading_parts
+	reset       := false
+	double_mode := false
+	sum         := 0
+	score       := 99
+	box         := Box{a = 5, b = 7}
+
+add_sum ::
+	$sum = sum + $int
+
+next_value :: items.count + items.added + 1
+
+make_item ::
+	$items.active = true
+	items.value = next_value
+
+reset_box ::
+	$box.a = 0
+
+double_all :: foreign items |proc| items
+	for (int row = 0; row < input->count; row += 1) input->value[row] *= 2;
+
+?reset? 0 score
+?reset? |reset_box| box
+?double_mode? items |double_all| items
+?items.active? items.value |add_sum| sum
+repeat 2 ?items.count + items.added < 4? |make_item| items

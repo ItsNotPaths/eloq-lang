@@ -393,13 +393,28 @@ check_table_foreign :: proc(program: ^Program, procedure: ^Procedure, table: ^Ty
 	}
 }
 
-// The table of `enemies |sort| enemies`, a line that hands a whole table to a foreign proc.
+// The table of `enemies |sort| enemies` (optionally after leading gates),
+// a line that hands a whole table to a foreign proc.
 table_flow :: proc(program: ^Program, parts: []Part) -> ^Type {
-	if len(parts) < 2 || parts[1].kind != .Procedure do return nil
-	procedure, is_procedure := program.names[parts[1].name].(^Procedure)
+	head := leading_gate_count(parts)
+	if len(parts) - head < 2 || parts[head].kind != .Data || parts[head + 1].kind != .Procedure do return nil
+	procedure, is_procedure := program.names[parts[head + 1].name].(^Procedure)
 	if !is_procedure || procedure.foreign_name == "" do return nil
-	table := table_named(program, parts[0].expression)
+	table := table_named(program, parts[head].expression)
 	return table if table != nil && table_named(program, procedure.foreign_types[0]) == table else nil
+}
+
+leading_gate_count :: proc(parts: []Part) -> int {
+	head := 0
+	for head < len(parts) && parts[head].kind == .Gate do head += 1
+	return head
+}
+
+uses_flow :: proc(expression: ^ast.Expr) -> bool {
+	for name in gather_names(expression) {
+		if name.name == FLOW_NAME do return true
+	}
+	return false
 }
 
 // A column name as a slot label, when every table agrees on its type.
@@ -549,11 +564,13 @@ check_assignment :: proc(program: ^Program, scope: ^Scope, assignment: ^ast.Assi
 
 check_line :: proc(program: ^Program, line: ^Line) {
 	parts := line.parts[:]
-	if len(parts) < 2 || parts[0].kind != .Data || parts[len(parts) - 1].kind != .Data {
-		fail(line.location, "a line needs data on both ends")
+	head := leading_gate_count(parts)
+	if len(parts) - head < 2 || parts[len(parts) - 1].kind != .Data {
+		fail(line.location, "a line needs a source and a destination")
 	}
 	if table := table_flow(program, parts); table != nil {
-		check_parts(program, parts[1:], table, nil, nil, &line.access, line.location)
+		check_leading_gates(program, parts[:head], nil, &line.access, line.location)
+		check_parts(program, parts[head + 1:], table, nil, nil, &line.access, line.location)
 		return
 	}
 	line.row_table = line_row_table(program, line)
@@ -562,9 +579,51 @@ check_line :: proc(program: ^Program, line: ^Line) {
 		last.appends = true
 		table.appends = true
 	}
-	scope := Scope{parsed = &parts[0].parsed, row_table = line.row_table, access = &line.access}
-	flow := default_type(type_of(program, &scope, parts[0].expression))
-	check_parts(program, parts[1:], flow, nil, line.row_table, &line.access, line.location)
+	check_leading_gates(program, parts[:head], line.row_table, &line.access, line.location)
+	flow: ^Type
+	if parts[head].kind == .Procedure {
+		destination := destination_of(parts[head + 1:], nil)
+		flow = check_producer(program, &parts[head], destination, line.row_table, &line.access, line.location)
+	} else {
+		scope := Scope{parsed = &parts[head].parsed, row_table = line.row_table, access = &line.access}
+		flow = default_type(type_of(program, &scope, parts[head].expression))
+	}
+	check_parts(program, parts[head + 1:], flow, nil, line.row_table, &line.access, line.location)
+}
+
+check_leading_gates :: proc(program: ^Program, gates: []Part, row_table: ^Type, access: ^Access, location: Location) {
+	for &gate in gates {
+		if uses_flow(gate.expression) do fail(location, "a gate before data cannot compare the flowing value")
+		scope := Scope{parsed = &gate.parsed, row_table = row_table, access = access}
+		if gate_type := type_of(program, &scope, gate.expression); gate_type.kind != .Boolean {
+			fail(location, "a gate needs a bool, got %s", gate_type.name)
+		}
+	}
+}
+
+// A proc at the start of a line produces a value without reading an incoming flow.
+check_producer :: proc(program: ^Program, part: ^Part, destination: ^Part, row_table: ^Type, access: ^Access, location: Location) -> ^Type {
+	if math_arity(part.name) > 0 || part.name == "remove" do fail(location, "%s needs an input value", part.name)
+	found, is_proc := program.names[part.name].(^Procedure)
+	if !is_proc do fail(location, "%s cannot start a line", part.name)
+	if found.overloaded do fail(location, "%s is overloaded, give it an input value", part.name)
+	check_procedure(program, found)
+	if found.foreign_name != "" || found.input != nil do fail(location, "%s needs an input value", part.name)
+	if found.output == nil do fail(location, "%s gives no value", part.name)
+	if found.output.read && (destination == nil || destination.appends) {
+		fail(location, "%s reads %s, give it an input value", part.name, found.output.name)
+	}
+	if destination != nil {
+		if !fits(destination_type(program, destination, row_table), found.output.type, location) {
+			fail(location, "%s gives %s, which does not fit its destination", part.name, found.output.type.name)
+		}
+		if !destination.appends {
+			destination_scope := Scope{parsed = &destination.parsed, row_table = row_table, access = access}
+			type_of(program, &destination_scope, destination.expression)
+		}
+	}
+	merge_access(access, found.access)
+	return found.output.type
 }
 
 // The table a line runs over, once per row: the one its columns or per-row values
